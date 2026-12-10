@@ -6,7 +6,9 @@
 
 A capture card viewer for playing your console in a Windows desktop window. Keep your PC workflow, native HDR10 and VRR, with a preview built for low latency.
 
-**Official NitLink repository.**
+**Community Linux fork of NitLink.**
+
+The [Linux build guide](docs/LINUX.md) covers Flatpak installation, capture setup, and experimental Wayland HDR10. The original Windows project is maintained by Klosed Lab. [Upstream NitLink](https://github.com/nitlink-dev/nitlink)
 
 Built and tested on the Elgato 4K Pro (PCIe), 4K S (USB), 4K X (USB), and Cam Link 4K (USB).
 

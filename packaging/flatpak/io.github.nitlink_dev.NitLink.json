@@ -1,0 +1,27 @@
+{
+  "app-id": "io.github.nitlink_dev.NitLink",
+  "runtime": "org.gnome.Platform",
+  "runtime-version": "51",
+  "sdk": "org.gnome.Sdk",
+  "command": "nitlink",
+  "finish-args": [
+    "--socket=wayland",
+    "--socket=fallback-x11",
+    "--share=ipc",
+    "--socket=pulseaudio",
+    "--device=all"
+  ],
+  "modules": [
+    {
+      "name": "nitlink",
+      "buildsystem": "cmake",
+      "sources": [
+        {
+          "type": "dir",
+          "path": "../..",
+          "skip": [".git", ".agents", ".aws", ".codex", ".flatpak-builder", "build", "build-dir", "repo"]
+        }
+      ]
+    }
+  ]
+}

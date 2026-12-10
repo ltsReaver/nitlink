@@ -2,6 +2,10 @@
 build/
 out/
 cmake-build-*/
+/.flatpak-builder/
+/build-dir/
+/repo/
+/NitLink.flatpak
 *.obj
 *.exe
 *.pdb

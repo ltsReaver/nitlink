@@ -4,6 +4,13 @@ project(NitLink VERSION 1.2.6 LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(src/linux)
+    return()
+elseif(NOT WIN32)
+    message(FATAL_ERROR "NitLink supports Windows and Linux.")
+endif()
+
 # Windows-specific settings
 if(WIN32)
     add_definitions(-DUNICODE -D_UNICODE -DNOMINMAX -DWIN32_LEAN_AND_MEAN)

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NitLink
+Comment=Preview a console or other HDMI source from a capture card
+Exec=nitlink
+Icon=io.github.nitlink_dev.NitLink
+Terminal=false
+Categories=AudioVideo;Video;
+Keywords=HDMI;Capture;Console;
