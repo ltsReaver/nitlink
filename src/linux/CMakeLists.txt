@@ -18,6 +18,18 @@ add_custom_command(OUTPUT "${content_type_header}" "${content_type_code}"
     DEPENDS "${content_type_xml}"
     VERBATIM)
 add_executable(nitlink main.cpp "${content_type_header}" "${content_type_code}")
+set(tearing_xml "${wayland_protocols}/staging/tearing-control/tearing-control-v1.xml")
+if(EXISTS "${tearing_xml}")
+    set(tearing_header "${CMAKE_CURRENT_BINARY_DIR}/tearing-control-client.h")
+    set(tearing_code "${CMAKE_CURRENT_BINARY_DIR}/tearing-control.c")
+    add_custom_command(OUTPUT "${tearing_header}" "${tearing_code}"
+        COMMAND "${wayland_scanner}" client-header "${tearing_xml}" "${tearing_header}"
+        COMMAND "${wayland_scanner}" private-code "${tearing_xml}" "${tearing_code}"
+        DEPENDS "${tearing_xml}"
+        VERBATIM)
+    target_sources(nitlink PRIVATE "${tearing_header}" "${tearing_code}")
+    target_compile_definitions(nitlink PRIVATE NITLINK_WAYLAND_TEARING=1)
+endif()
 target_include_directories(nitlink PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(nitlink PRIVATE PkgConfig::NITLINK_LINUX)
 target_compile_options(nitlink PRIVATE -Wall -Wextra -Wpedantic)

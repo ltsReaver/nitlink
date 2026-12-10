@@ -273,6 +273,29 @@
       border: 1px solid var(--hair2); border-radius: 0; padding: 6px 8px;
       font-family: var(--sans); font-size: 12px; outline: none; cursor: pointer;
     }
+    .linux-picker { display: flex; align-items: center; gap: 8px; max-width: 45vw; }
+    .linux-picker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .linux-picker::after {
+      content: ''; flex: none; border: 4px solid transparent;
+      border-top-color: var(--ink2); transform: translateY(2px);
+    }
+    .linux-picker:focus-visible { outline: 2px solid var(--accent); }
+    #pane-video .row[aria-disabled="true"] { opacity: .55; cursor: default; }
+    .linux-picker-options {
+      position: fixed; inset: auto; margin: 0; padding: 4px;
+      width: max-content; max-width: min(300px, calc(100vw - 32px)); overflow: auto;
+      background: var(--band); color: var(--ink); border: 1px solid var(--hair2);
+      box-shadow: 0 8px 20px #0006;
+    }
+    .linux-picker-options button {
+      display: block; width: 100%; padding: 6px 8px; border: 0;
+      background: transparent; color: inherit; text-align: left; overflow-wrap: anywhere;
+    }
+    .linux-picker-options button[aria-pressed="true"] { color: var(--accent-text); }
+    .linux-picker-options button:disabled { color: var(--ink3); }
+    .linux-picker-options button:enabled:is(:hover, :focus-visible) {
+      background: var(--accent-soft); outline: 1px solid var(--accent); outline-offset: -1px;
+    }
 
     .toast {
       position: fixed; top: 16px; left: 50%; transform: translateX(-50%) translateY(-10px);

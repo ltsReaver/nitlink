@@ -141,7 +141,7 @@
     for (const [id, action] of [['audio-fifo','setAudioFifoMs'], ['audio-render','setAudioRenderMs']]) {
       document.getElementById(id)?.addEventListener('change', e => {
         const n = Number(e.target.value);
-        if (!Number.isInteger(n) || n < 3 || n > 100) { e.target.reportValidity(); return; }
+        if (!Number.isInteger(n) || !e.target.checkValidity()) { e.target.reportValidity(); return; }
         post(action, n);
       });
     }
@@ -888,7 +888,7 @@
 
     const applyState = s => {
       if (!s) return;
-      if (s.locale) applyTranslations(s.locale);
+      if (s.locale) applyTranslations(s.locale === 'system' ? detectStandaloneLocale() : s.locale);
       if (languageSelect && s.languagePreference) languageSelect.value = s.languagePreference;
       const setToggle = (id, on) => { const el = document.getElementById(id); if (el) el.classList.toggle('on', !!on); };
       const setText = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };

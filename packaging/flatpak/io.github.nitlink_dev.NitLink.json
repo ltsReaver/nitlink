@@ -15,6 +15,7 @@
     {
       "name": "nitlink",
       "buildsystem": "cmake",
+      "config-opts": ["-DCMAKE_BUILD_TYPE=Release"],
       "sources": [
         {
           "type": "dir",

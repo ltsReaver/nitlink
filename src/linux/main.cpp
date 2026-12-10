@@ -10,6 +10,9 @@
 #include <gst/wayland/gstwlcontext.h>
 #include <wayland-client.h>
 #include "content-type-client.h"
+#ifdef NITLINK_WAYLAND_TEARING
+#include "tearing-control-client.h"
+#endif
 
 #include <fcntl.h>
 #include <linux/videodev2.h>
@@ -33,6 +36,17 @@ constexpr char appId[] = "io.github.nitlink_dev.NitLink";
 constexpr char automaticAudio[] = "@automatic";
 constexpr char menuUri[] = "nitlink://settings/nitlink-menu.html";
 constexpr int settingsWidth = 420;
+constexpr struct {
+    const char* label;
+    double ratio;
+} aspectPresets[] = {
+    {"Auto", 0}, {"4:3", 4.0 / 3}, {"16:9", 16.0 / 9},
+    {"16:10", 16.0 / 10}, {"21:9", 21.0 / 9}, {"Stretch", -1},
+};
+constexpr std::string_view languages[] = {
+    "system", "en-US", "de-DE", "ko-KR", "tr-TR", "zh-CN", "zh-TW",
+};
+constexpr const char* noSignalFits[] = {"contain", "cover", "stretch"};
 
 #if G_BYTE_ORDER == G_LITTLE_ENDIAN
 #define CAIRO_VIDEO_FORMAT "BGRx"
@@ -40,10 +54,20 @@ constexpr int settingsWidth = 420;
 #define CAIRO_VIDEO_FORMAT "xRGB"
 #endif
 
-// Keep only the newest frame so a slow repaint cannot build up capture latency.
+// Skip stale raw or MJPEG frames before doing decode and color conversion.
+constexpr char latestCaptureFrame[] =
+    " ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0";
+// A slow repaint can also skip frames that have already been converted.
 constexpr char videoOutput[] =
     " ! videoconvert ! video/x-raw,format=" CAIRO_VIDEO_FORMAT
     " ! appsink name=preview max-buffers=1 drop=true sync=false enable-last-sample=false";
+constexpr std::string_view pacingModes[] = {"latest", "captured", "unique"};
+
+void configureVideoTiming(GstElement* sink, bool lowLatency, guint64 clockedDeadline)
+{
+    g_object_set(sink, "sync", !lowLatency,
+        "processing-deadline", lowLatency ? guint64{0} : clockedDeadline, nullptr);
+}
 
 struct Mode {
     const char* label;
@@ -113,6 +137,8 @@ struct Pipeline {
             return {};
         GstPtr<GstBus> bus(gst_element_get_bus(element.get()));
         while (GstPtr<GstMessage> message{gst_bus_pop(bus.get())}) {
+            if (GST_MESSAGE_TYPE(message.get()) == GST_MESSAGE_LATENCY)
+                gst_bin_recalculate_latency(GST_BIN(element.get()));
             if (GST_MESSAGE_TYPE(message.get()) == GST_MESSAGE_EOS)
                 return "The capture stream ended.";
             if (GST_MESSAGE_TYPE(message.get()) == GST_MESSAGE_ERROR) {
@@ -179,6 +205,16 @@ struct CairoUnref {
     void operator()(cairo_surface_t* surface) const { cairo_surface_destroy(surface); }
 };
 using Image = std::unique_ptr<cairo_surface_t, CairoUnref>;
+using Pixbuf = std::unique_ptr<GdkPixbuf, decltype(&g_object_unref)>;
+
+Pixbuf loadNoSignalImage(const std::string& path)
+{
+    int width = 0, height = 0;
+    if (path.empty() || !gdk_pixbuf_get_file_info(path.c_str(), &width, &height) ||
+        width <= 0 || height <= 0 || static_cast<std::int64_t>(width) * height > 32'000'000)
+        return {nullptr, g_object_unref};
+    return {gdk_pixbuf_new_from_file(path.c_str(), nullptr), g_object_unref};
+}
 
 Image frameImage(GstSample* sample)
 {
@@ -209,6 +245,24 @@ Image frameImage(GstSample* sample)
     }
     frame.release();
     return image;
+}
+
+bool samePicture(GstSample* a, GstSample* b)
+{
+    const auto first = frameImage(a);
+    const auto second = frameImage(b);
+    if (!first || !second)
+        return false;
+    const auto* firstBytes = cairo_image_surface_get_data(first.get());
+    const auto* secondBytes = cairo_image_surface_get_data(second.get());
+    const auto firstStride = cairo_image_surface_get_stride(first.get());
+    const auto secondStride = cairo_image_surface_get_stride(second.get());
+    const auto rowBytes = cairo_image_surface_get_width(first.get()) * 4;
+    for (int row = 0; row < cairo_image_surface_get_height(first.get()); ++row) {
+        if (std::memcmp(firstBytes + row * firstStride, secondBytes + row * secondStride, rowBytes) != 0)
+            return false;
+    }
+    return true;
 }
 
 struct Choice {
@@ -259,14 +313,23 @@ private:
     void initWaylandFeatures();
     void resetWaylandFeatures();
     void updateContentHint();
+    void updatePresentationHint();
     void startAudio();
     void stopVideo();
     void setVolume();
     void poll();
-    void receiveFrame();
-    void draw(cairo_t* cr) const;
+    bool receiveFrame();
+    void frameReady();
+    void queuePreviewDraw();
+    void draw(GtkWidget* target, cairo_t* cr);
+    void drawNoSignal(GtkWidget* target, cairo_t* cr) const;
+    void chooseNoSignalImage();
     void screenshot();
     void toggleFullscreen();
+    void togglePictureInPicture();
+    void cycleAspect();
+    void updateCursor();
+    void updateSleepInhibition();
     void setLowLatency(bool enabled);
     void setHdrPreference(bool enabled);
     void toggleSettings();
@@ -281,11 +344,15 @@ private:
     GstPtr<GstElement> sink;
     GstPtr<GstElement> hdrSink;
     GstPtr<GstSample> newestFrame;
+    GtkApplication* application;
     GtkWidget* window;
     GtkWidget* overlay;
     GtkWidget* canvas;
     GtkWidget* status;
     GtkWidget* settingsButton;
+    GtkWidget* pipWindow = nullptr;
+    GtkWidget* pipCanvas = nullptr;
+    GtkNativeDialog* noSignalChooser = nullptr;
     WebKitWebView* settingsView = nullptr;
     std::vector<Device> devices;
     std::vector<Choice> videoChoices;
@@ -306,15 +373,36 @@ private:
     guint frameWatch = 0;
     guint timer = 0;
     double volume = 1.0;
+    double pipOpacity = 0.9;
+    int audioCaptureBuffer = 40;
+    int audioPlaybackBuffer = 40;
     bool settingsReady = false;
     bool fullscreen = false;
     bool muted = false;
     bool lowLatency = true;
+    bool vsync = true;
+    unsigned pacing = 0;
+    bool audioDrift = true;
+    bool audioDiagnostics = false;
+    bool hideCursor = false;
+    bool preventSleep = false;
+    bool panelLeft = false;
+    guint sleepInhibitor = 0;
+    unsigned aspect = 0;
+    std::string language = "system";
+    bool customNoSignal = false;
+    bool dimNoSignal = true;
+    unsigned noSignalFit = 0;
+    std::string noSignalPath;
+    Pixbuf noSignalImage{nullptr, g_object_unref};
     bool preferHdr = false;
     bool adaptiveSyncHint = true;
     bool hdrProtocol = false;
     bool gameContent = false;
     wp_content_type_v1* contentType = nullptr;
+#ifdef NITLINK_WAYLAND_TEARING
+    wp_tearing_control_v1* tearingControl = nullptr;
+#endif
     bool hdrFrame = false;
     gint64 hdrDeadline = 0;
     std::string hdrNotice;
@@ -328,7 +416,7 @@ private:
     unsigned audioDiscoveryRetries = 0;
 };
 
-Viewer::Viewer(GtkApplication* app)
+Viewer::Viewer(GtkApplication* app) : application(app)
 {
     loadPreferences();
     window = gtk_application_window_new(app);
@@ -376,15 +464,15 @@ Viewer::Viewer(GtkApplication* app)
             const int width = gtk_widget_get_allocated_width(GTK_WIDGET(container));
             allocation->width = std::min(settingsWidth, width);
             allocation->height = gtk_widget_get_allocated_height(GTK_WIDGET(container));
-            allocation->x = width - allocation->width;
+            allocation->x = self->panelLeft ? 0 : width - allocation->width;
             allocation->y = 0;
             return TRUE;
         }), this);
     g_signal_connect(canvas, "size-allocate", G_CALLBACK(+[](GtkWidget*, GdkRectangle*, Viewer* self) {
         self->resizeHdr();
     }), this);
-    g_signal_connect(canvas, "draw", G_CALLBACK(+[](GtkWidget*, cairo_t* cr, Viewer* self) -> gboolean {
-        self->draw(cr);
+    g_signal_connect(canvas, "draw", G_CALLBACK(+[](GtkWidget* target, cairo_t* cr, Viewer* self) -> gboolean {
+        self->draw(target, cr);
         return TRUE;
     }), this);
     g_signal_connect(settingsButton, "clicked", G_CALLBACK(+[](GtkButton*, Viewer* self) {
@@ -424,6 +512,10 @@ Viewer::Viewer(GtkApplication* app)
             self->setHdrPreference(!self->preferHdr);
         else if ((event->state & GDK_MOD1_MASK) && event->keyval == GDK_KEY_l)
             self->setLowLatency(!self->lowLatency);
+        else if ((event->state & GDK_MOD1_MASK) && event->keyval == GDK_KEY_a)
+            self->cycleAspect();
+        else if ((event->state & GDK_MOD1_MASK) && event->keyval == GDK_KEY_o)
+            self->togglePictureInPicture();
         else
             return FALSE;
         return TRUE;
@@ -440,15 +532,15 @@ Viewer::Viewer(GtkApplication* app)
         frameWatch = g_unix_fd_add(frameEvent, G_IO_IN, +[](gint fd, GIOCondition, gpointer data) -> gboolean {
             std::uint64_t arrivals;
             if (read(fd, &arrivals, sizeof arrivals) == sizeof arrivals)
-                static_cast<Viewer*>(data)->receiveFrame();
+                static_cast<Viewer*>(data)->frameReady();
             return G_SOURCE_CONTINUE;
         }, this);
     }
     timer = g_timeout_add(frameWatch ? 100 : 8, +[](gpointer data) -> gboolean {
         auto* self = static_cast<Viewer*>(data);
         self->poll();
-        if (!self->frameWatch)
-            self->receiveFrame();
+        if (!self->frameWatch && self->receiveFrame())
+            self->queuePreviewDraw();
         return G_SOURCE_CONTINUE;
     }, this);
 
@@ -470,12 +562,23 @@ Viewer::Viewer(GtkApplication* app)
     if (restoreFullscreen)
         gtk_window_fullscreen(GTK_WINDOW(window));
     gtk_widget_show_all(window);
+    updateSleepInhibition();
     refresh();
     gtk_window_present(GTK_WINDOW(window));
 }
 
 Viewer::~Viewer()
 {
+    if (noSignalChooser) {
+        gtk_native_dialog_destroy(noSignalChooser);
+        g_object_unref(noSignalChooser);
+    }
+    if (pipWindow) {
+        g_signal_handlers_disconnect_by_data(pipWindow, this);
+        gtk_widget_destroy(pipWindow);
+    }
+    if (sleepInhibitor)
+        gtk_application_uninhibit(application, sleepInhibitor);
     g_signal_handlers_disconnect_by_data(window, this);
     resetWaylandFeatures();
     if (deviceMonitor) {
@@ -656,6 +759,31 @@ void Viewer::loadPreferences()
             0, static_cast<int>(std::size(modes)) - 1);
         if (g_key_file_has_key(config, "Viewer", "low-latency", nullptr))
             lowLatency = g_key_file_get_boolean(config, "Viewer", "low-latency", nullptr);
+        if (g_key_file_has_key(config, "Viewer", "vsync", nullptr))
+            vsync = g_key_file_get_boolean(config, "Viewer", "vsync", nullptr);
+        if (g_key_file_has_key(config, "Viewer", "audio-drift", nullptr))
+            audioDrift = g_key_file_get_boolean(config, "Viewer", "audio-drift", nullptr);
+        if (const auto saved = string("pacing"); !saved.empty()) {
+            const auto position = std::find(std::begin(pacingModes), std::end(pacingModes), saved);
+            if (position != std::end(pacingModes))
+                pacing = position - std::begin(pacingModes);
+        }
+        hideCursor = g_key_file_get_boolean(config, "Viewer", "hide-cursor", nullptr);
+        preventSleep = g_key_file_get_boolean(config, "Viewer", "prevent-sleep", nullptr);
+        panelLeft = g_key_file_get_boolean(config, "Viewer", "panel-left", nullptr);
+        aspect = std::clamp(g_key_file_get_integer(config, "Viewer", "aspect", nullptr),
+            0, static_cast<int>(std::size(aspectPresets) - 1));
+        if (const auto saved = string("language");
+            std::find(std::begin(languages), std::end(languages), saved) != std::end(languages))
+            language = saved;
+        customNoSignal = g_key_file_get_boolean(config, "Viewer", "custom-no-signal", nullptr);
+        if (g_key_file_has_key(config, "Viewer", "dim-no-signal", nullptr))
+            dimNoSignal = g_key_file_get_boolean(config, "Viewer", "dim-no-signal", nullptr);
+        noSignalFit = std::clamp(g_key_file_get_integer(config, "Viewer", "no-signal-fit", nullptr),
+            0, static_cast<int>(std::size(noSignalFits) - 1));
+        noSignalPath = string("no-signal-image");
+        if (customNoSignal)
+            noSignalImage = loadNoSignalImage(noSignalPath);
         muted = g_key_file_get_boolean(config, "Viewer", "muted", nullptr);
         preferHdr = g_key_file_get_boolean(config, "Viewer", "prefer-hdr10", nullptr);
         if (g_key_file_has_key(config, "Viewer", "adaptive-sync-hint", nullptr))
@@ -663,6 +791,16 @@ void Viewer::loadPreferences()
         const double gain = g_key_file_get_double(config, "Viewer", "volume", nullptr);
         if (g_key_file_has_key(config, "Viewer", "volume", nullptr) && gain >= 0.0 && gain <= 1.0)
             volume = gain;
+        const double opacity = g_key_file_get_double(config, "Viewer", "pip-opacity", nullptr);
+        if (opacity >= 0.1 && opacity <= 1.0)
+            pipOpacity = opacity;
+        for (const auto& [key, target] : {
+                 std::pair{"audio-capture-buffer-ms", &audioCaptureBuffer},
+                 std::pair{"audio-playback-buffer-ms", &audioPlaybackBuffer}}) {
+            const int ms = g_key_file_get_integer(config, "Viewer", key, nullptr);
+            if (ms >= 20 && ms <= 100)
+                *target = ms;
+        }
         preferredVideo = string("video-device");
         preferredVideoLabel = string("video-label");
         if (const auto suffix = preferredVideoLabel.rfind(" (/dev/video"); suffix != std::string::npos)
@@ -693,10 +831,25 @@ void Viewer::savePreferences() const
     GKeyFile* config = g_key_file_new();
     g_key_file_set_integer(config, "Viewer", "mode", mode);
     g_key_file_set_boolean(config, "Viewer", "low-latency", lowLatency);
+    g_key_file_set_boolean(config, "Viewer", "vsync", vsync);
+    g_key_file_set_boolean(config, "Viewer", "audio-drift", audioDrift);
+    g_key_file_set_string(config, "Viewer", "pacing", pacingModes[pacing].data());
+    g_key_file_set_boolean(config, "Viewer", "hide-cursor", hideCursor);
+    g_key_file_set_boolean(config, "Viewer", "prevent-sleep", preventSleep);
+    g_key_file_set_boolean(config, "Viewer", "panel-left", panelLeft);
+    g_key_file_set_integer(config, "Viewer", "aspect", aspect);
+    g_key_file_set_string(config, "Viewer", "language", language.c_str());
+    g_key_file_set_boolean(config, "Viewer", "custom-no-signal", customNoSignal);
+    g_key_file_set_boolean(config, "Viewer", "dim-no-signal", dimNoSignal);
+    g_key_file_set_integer(config, "Viewer", "no-signal-fit", noSignalFit);
+    g_key_file_set_string(config, "Viewer", "no-signal-image", noSignalPath.c_str());
     g_key_file_set_boolean(config, "Viewer", "muted", muted);
     g_key_file_set_boolean(config, "Viewer", "prefer-hdr10", preferHdr);
     g_key_file_set_boolean(config, "Viewer", "adaptive-sync-hint", adaptiveSyncHint);
     g_key_file_set_double(config, "Viewer", "volume", volume);
+    g_key_file_set_double(config, "Viewer", "pip-opacity", pipOpacity);
+    g_key_file_set_integer(config, "Viewer", "audio-capture-buffer-ms", audioCaptureBuffer);
+    g_key_file_set_integer(config, "Viewer", "audio-playback-buffer-ms", audioPlaybackBuffer);
     g_key_file_set_string(config, "Viewer", "video-device", preferredVideo.c_str());
     g_key_file_set_string(config, "Viewer", "video-label", preferredVideoLabel.c_str());
     g_key_file_set_string(config, "Viewer", "video-bus", preferredVideoBus.c_str());
@@ -730,7 +883,8 @@ std::string videoPipeline(const char* modeCaps)
     std::string caps = "video/x-raw;image/jpeg";
     if (*modeCaps)
         caps = std::string("video/x-raw,") + modeCaps + ";image/jpeg," + modeCaps;
-    return "v4l2src name=capture ! capsfilter caps=\"" + caps + "\" ! decodebin" + videoOutput;
+    return "v4l2src name=capture ! capsfilter caps=\"" + caps + "\"" +
+        latestCaptureFrame + " ! decodebin" + videoOutput;
 }
 
 void Viewer::initWaylandFeatures()
@@ -755,6 +909,9 @@ void Viewer::initWaylandFeatures()
     struct Features {
         bool color = false;
         wp_content_type_manager_v1* content = nullptr;
+#ifdef NITLINK_WAYLAND_TEARING
+        wp_tearing_control_manager_v1* tearing = nullptr;
+#endif
     } features;
     const wl_registry_listener listener = {
         +[](void* data, wl_registry* registry, std::uint32_t name, const char* interface, std::uint32_t) {
@@ -764,6 +921,11 @@ void Viewer::initWaylandFeatures()
             } else if (g_strcmp0(interface, wp_content_type_manager_v1_interface.name) == 0) {
                 features.content = static_cast<wp_content_type_manager_v1*>(
                     wl_registry_bind(registry, name, &wp_content_type_manager_v1_interface, 1));
+#ifdef NITLINK_WAYLAND_TEARING
+            } else if (g_strcmp0(interface, wp_tearing_control_manager_v1_interface.name) == 0) {
+                features.tearing = static_cast<wp_tearing_control_manager_v1*>(
+                    wl_registry_bind(registry, name, &wp_tearing_control_manager_v1_interface, 1));
+#endif
             }
         },
         +[](void*, wl_registry*, std::uint32_t) {}
@@ -775,20 +937,47 @@ void Viewer::initWaylandFeatures()
             wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(features.content), nullptr);
             contentType = wp_content_type_manager_v1_get_surface_content_type(features.content, surface);
         }
+#ifdef NITLINK_WAYLAND_TEARING
+        if (features.tearing) {
+            wl_proxy_set_queue(reinterpret_cast<wl_proxy*>(features.tearing), nullptr);
+            tearingControl = wp_tearing_control_manager_v1_get_tearing_control(features.tearing, surface);
+            updatePresentationHint();
+        }
+#endif
     }
     if (features.content)
         wp_content_type_manager_v1_destroy(features.content);
+#ifdef NITLINK_WAYLAND_TEARING
+    if (features.tearing)
+        wp_tearing_control_manager_v1_destroy(features.tearing);
+#endif
     wl_registry_destroy(registry);
     wl_event_queue_destroy(queue);
 }
 
 void Viewer::resetWaylandFeatures()
 {
+#ifdef NITLINK_WAYLAND_TEARING
+    if (tearingControl)
+        wp_tearing_control_v1_destroy(tearingControl);
+    tearingControl = nullptr;
+#endif
     if (contentType)
         wp_content_type_v1_destroy(contentType);
     contentType = nullptr;
     hdrProtocol = false;
     gameContent = false;
+}
+
+void Viewer::updatePresentationHint()
+{
+#ifdef NITLINK_WAYLAND_TEARING
+    if (!tearingControl)
+        return;
+    wp_tearing_control_v1_set_presentation_hint(tearingControl, vsync
+        ? WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC
+        : WP_TEARING_CONTROL_V1_PRESENTATION_HINT_ASYNC);
+#endif
 }
 
 void Viewer::updateContentHint()
@@ -832,15 +1021,14 @@ std::string Viewer::startHdr()
         "video/x-raw,format=(string){BGR10A2_LE,RGB10A2_LE,BGR10x2_LE,RGB10x2_LE},colorimetry=" +
         std::string(rgbColor.get());
     auto error = video.build("v4l2src name=capture ! capsfilter caps=\"" + caps +
-        "\" ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0"
-        " ! videoconvert ! capsfilter caps=\"" + outputCaps +
+        "\"" + latestCaptureFrame + " ! videoconvert ! capsfilter caps=\"" + outputCaps +
         "\" ! waylandsink name=hdr force-aspect-ratio=true");
     if (!error.empty())
         return error;
     auto source = video.child("capture");
     g_object_set(source.get(), "device", videoDevice.c_str(), nullptr);
     hdrSink = video.child("hdr");
-    g_object_set(hdrSink.get(), "sync", !lowLatency, nullptr);
+    configureVideoTiming(hdrSink.get(), lowLatency, 15 * GST_MSECOND);
     auto* context = gst_wl_display_handle_context_new(wayland);
     gst_element_set_context(hdrSink.get(), context);
     gst_context_unref(context);
@@ -861,8 +1049,12 @@ void Viewer::resizeHdr()
     if (!gtk_widget_translate_coordinates(canvas, window, 0, 0, &x, &y))
         return;
     int width = gtk_widget_get_allocated_width(canvas);
-    if (settingsView && gtk_widget_get_visible(GTK_WIDGET(settingsView)))
-        width -= settingsWidth;
+    if (settingsView && gtk_widget_get_visible(GTK_WIDGET(settingsView))) {
+        const int sidebarWidth = std::min(settingsWidth, width);
+        width -= sidebarWidth;
+        if (panelLeft)
+            x += sidebarWidth;
+    }
     const int height = gtk_widget_get_allocated_height(canvas);
     gst_video_overlay_set_render_rectangle(GST_VIDEO_OVERLAY(hdrSink.get()), x, y,
         std::max(1, width), std::max(1, height));
@@ -876,6 +1068,8 @@ void Viewer::startVideo(bool tryHdr)
     if (tryHdr && preferHdr && !videoDevice.empty()) {
         auto error = startHdr();
         if (error.empty()) {
+            if (pipWindow)
+                gtk_widget_destroy(pipWindow);
             hdrDeadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
             videoStatus = "Waiting for a P010 HDR10 signal…";
             updateSettings();
@@ -896,7 +1090,7 @@ void Viewer::startVideo(bool tryHdr)
             auto source = video.child("capture");
             g_object_set(source.get(), "device", videoDevice.c_str(), nullptr);
             sink = video.child("preview");
-            g_object_set(sink.get(), "sync", !lowLatency, nullptr);
+            configureVideoTiming(sink.get(), lowLatency, 20 * GST_MSECOND);
             if (frameWatch) {
                 GstAppSinkCallbacks callbacks{};
                 callbacks.new_sample = +[](GstAppSink*, gpointer data) {
@@ -933,7 +1127,7 @@ void Viewer::stopVideo()
     newestFrame.reset();
     videoInfo = {};
     resolutionFormat = "—";
-    gtk_widget_queue_draw(canvas);
+    queuePreviewDraw();
 }
 
 void Viewer::startAudio()
@@ -952,9 +1146,11 @@ void Viewer::startAudio()
         if (factory)
             gst_object_unref(factory);
     } else {
-        auto error = audio.build(
-            "pulsesrc name=input buffer-time=40000 latency-time=10000 ! audioconvert ! audioresample"
-            " ! volume name=gain ! pulsesink buffer-time=40000 latency-time=10000");
+        auto error = audio.build(std::string("pulsesrc name=input slave-method=") + (audioDrift ? "skew" : "none") +
+            " buffer-time=" + std::to_string(audioCaptureBuffer * 1000) +
+            " latency-time=10000 ! audioconvert ! audioresample ! volume name=gain ! pulsesink buffer-time=" +
+            std::to_string(audioPlaybackBuffer * 1000) + " latency-time=10000 slave-method=" +
+            (audioDrift ? "skew" : "none"));
         if (error.empty()) {
             auto source = audio.child("input");
             g_object_set(source.get(), "device", audioDevice.c_str(), nullptr);
@@ -985,12 +1181,14 @@ void Viewer::setVolume()
 
 void Viewer::setLowLatency(bool enabled)
 {
+    if (lowLatency == enabled)
+        return;
     lowLatency = enabled;
     scheduleSave();
     if (sink)
-        g_object_set(sink.get(), "sync", !lowLatency, nullptr);
+        configureVideoTiming(sink.get(), lowLatency, 20 * GST_MSECOND);
     if (hdrSink)
-        g_object_set(hdrSink.get(), "sync", !lowLatency, nullptr);
+        configureVideoTiming(hdrSink.get(), lowLatency, 15 * GST_MSECOND);
     updateSettings();
 }
 
@@ -1038,15 +1236,19 @@ void Viewer::poll()
         updateSettings();
 }
 
-void Viewer::receiveFrame()
+bool Viewer::receiveFrame()
 {
     if (!sink)
-        return;
+        return false;
     GstPtr<GstSample> sample(gst_app_sink_try_pull_sample(GST_APP_SINK(sink.get()), 0));
     if (!sample)
-        return;
+        return false;
     const bool formatChanged = !newestFrame ||
         !gst_caps_is_equal(gst_sample_get_caps(sample.get()), gst_sample_get_caps(newestFrame.get()));
+    if (pacing == 2 && !formatChanged && samePicture(sample.get(), newestFrame.get())) {
+        newestFrame = std::move(sample);
+        return false;
+    }
     newestFrame = std::move(sample);
     if (formatChanged) {
         gst_video_info_from_caps(&videoInfo, gst_sample_get_caps(newestFrame.get()));
@@ -1064,27 +1266,113 @@ void Viewer::receiveFrame()
         videoStatus = "Video preview active";
         updateSettings();
     }
-    gtk_widget_queue_draw(canvas);
+    return true;
 }
 
-void Viewer::draw(cairo_t* cr) const
+void Viewer::frameReady()
 {
-    cairo_set_source_rgb(cr, 0.025, 0.025, 0.025);
-    cairo_paint(cr);
+    if (pacing == 0 || receiveFrame())
+        queuePreviewDraw();
+}
+
+void Viewer::queuePreviewDraw()
+{
+    gtk_widget_queue_draw(canvas);
+    if (pipCanvas)
+        gtk_widget_queue_draw(pipCanvas);
+}
+
+void Viewer::draw(GtkWidget* target, cairo_t* cr)
+{
+    // GTK can coalesce frame notifications while waiting to repaint.
+    if (pacing == 0)
+        receiveFrame();
     Image frame = frameImage(newestFrame.get());
-    if (!frame)
+    if (!frame) {
+        drawNoSignal(target, cr);
         return;
+    }
 
     const int frameWidth = cairo_image_surface_get_width(frame.get());
     const int frameHeight = cairo_image_surface_get_height(frame.get());
-    const double width = gtk_widget_get_allocated_width(canvas);
-    const double height = gtk_widget_get_allocated_height(canvas);
-    const double scale = std::min(width / frameWidth, height / frameHeight);
-    cairo_translate(cr, (width - scale * frameWidth) / 2, (height - scale * frameHeight) / 2);
-    cairo_scale(cr, scale, scale);
+    const double width = gtk_widget_get_allocated_width(target);
+    const double height = gtk_widget_get_allocated_height(target);
+    const double preset = aspectPresets[aspect].ratio;
+    const double ratio = preset > 0 ? preset :
+        static_cast<double>(frameWidth) * std::max(1, videoInfo.par_n) /
+        (frameHeight * std::max(1, videoInfo.par_d));
+    const double pictureWidth = preset < 0 ? width : std::min(width, height * ratio);
+    const double pictureHeight = preset < 0 ? height : std::min(height, width / ratio);
+    if (pictureWidth < width || pictureHeight < height) {
+        cairo_set_source_rgb(cr, 0.025, 0.025, 0.025);
+        cairo_paint(cr);
+    }
+    cairo_translate(cr, (width - pictureWidth) / 2, (height - pictureHeight) / 2);
+    cairo_scale(cr, pictureWidth / frameWidth, pictureHeight / frameHeight);
     cairo_set_source_surface(cr, frame.get(), 0, 0);
     cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    cairo_rectangle(cr, 0, 0, frameWidth, frameHeight);
+    cairo_fill(cr);
+}
+
+void Viewer::drawNoSignal(GtkWidget* target, cairo_t* cr) const
+{
+    cairo_set_source_rgb(cr, 0.025, 0.025, 0.025);
     cairo_paint(cr);
+    if (!customNoSignal || !noSignalImage || hdrFrame)
+        return;
+    const double width = gtk_widget_get_allocated_width(target);
+    const double height = gtk_widget_get_allocated_height(target);
+    const double imageWidth = gdk_pixbuf_get_width(noSignalImage.get());
+    const double imageHeight = gdk_pixbuf_get_height(noSignalImage.get());
+    double scaleX = width / imageWidth;
+    double scaleY = height / imageHeight;
+    if (noSignalFit != 2)
+        scaleX = scaleY = noSignalFit == 0 ? std::min(scaleX, scaleY) : std::max(scaleX, scaleY);
+    cairo_translate(cr, (width - imageWidth * scaleX) / 2, (height - imageHeight * scaleY) / 2);
+    cairo_scale(cr, scaleX, scaleY);
+    gdk_cairo_set_source_pixbuf(cr, noSignalImage.get(), 0, 0);
+    cairo_paint_with_alpha(cr, dimNoSignal ? 0.45 : 1.0);
+}
+
+void Viewer::chooseNoSignalImage()
+{
+    if (noSignalChooser)
+        return;
+    auto* dialog = gtk_file_chooser_native_new("Choose a no-signal image", GTK_WINDOW(window),
+        GTK_FILE_CHOOSER_ACTION_OPEN, "_Open", "_Cancel");
+    noSignalChooser = GTK_NATIVE_DIALOG(dialog);
+    gtk_native_dialog_set_modal(noSignalChooser, TRUE);
+    auto* filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Images");
+    gtk_file_filter_add_pixbuf_formats(filter);
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
+    g_signal_connect(dialog, "response", G_CALLBACK(+[](GtkNativeDialog* chooser, int response, Viewer* self) {
+        self->noSignalChooser = nullptr;
+        if (response == GTK_RESPONSE_ACCEPT) {
+            Text path(gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(chooser)), g_free);
+            if (path && g_utf8_validate(path.get(), -1, nullptr)) {
+                auto image = loadNoSignalImage(path.get());
+                if (image) {
+                    self->noSignalPath = path.get();
+                    self->noSignalImage = std::move(image);
+                    self->scheduleSave();
+                    self->queuePreviewDraw();
+                    self->updateSettings();
+                    g_object_unref(chooser);
+                    return;
+                }
+            }
+            auto* error = gtk_message_dialog_new(GTK_WINDOW(self->window),
+                static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+                GTK_MESSAGE_ERROR, GTK_BUTTONS_CLOSE, "Choose a readable image up to 32 megapixels.");
+            g_signal_connect_swapped(error, "response", G_CALLBACK(gtk_widget_destroy), error);
+            gtk_widget_show(error);
+        }
+        g_object_unref(chooser);
+    }), this);
+    gtk_native_dialog_show(noSignalChooser);
 }
 
 void saveImage(cairo_surface_t* image, GFile* file, GError** error)
@@ -1183,6 +1471,7 @@ void Viewer::closeSettings()
 {
     gtk_widget_hide(GTK_WIDGET(settingsView));
     resizeHdr();
+    updateCursor();
     gtk_widget_grab_focus(canvas);
 }
 
@@ -1253,6 +1542,7 @@ void Viewer::toggleSettings()
     }
     gtk_widget_show(GTK_WIDGET(settingsView));
     resizeHdr();
+    updateCursor();
     gtk_widget_grab_focus(GTK_WIDGET(settingsView));
     updateSettings();
 }
@@ -1307,6 +1597,78 @@ void Viewer::handleMessage(JSCValue* message)
         }
     } else if (action == "toggleLowLatency" && jsc_value_is_boolean(value)) {
         setLowLatency(jsc_value_to_boolean(value));
+#ifdef NITLINK_WAYLAND_TEARING
+    } else if (action == "toggleVSync" && tearingControl && jsc_value_is_boolean(value)) {
+        vsync = jsc_value_to_boolean(value);
+        updatePresentationHint();
+        queuePreviewDraw();
+        scheduleSave();
+        updateSettings();
+#endif
+    } else if (action == "cyclePresentPacing" && !hdrSink) {
+        pacing = (pacing + 1) % std::size(pacingModes);
+        frameReady();
+        scheduleSave();
+        updateSettings();
+    } else if (action == "setAudioDrift" && jsc_value_is_boolean(value)) {
+        const bool enabled = jsc_value_to_boolean(value);
+        if (audioDrift != enabled) {
+            audioDrift = enabled;
+            scheduleSave();
+            if (audio.element)
+                startAudio();
+            else
+                updateSettings();
+        }
+    } else if (action == "audioDiagnostics" && jsc_value_is_boolean(value)) {
+        audioDiagnostics = jsc_value_to_boolean(value);
+        if (audioDiagnostics)
+            updateSettings();
+    } else if (action == "audioDiagnosticsRefresh" && audioDiagnostics) {
+        updateSettings();
+    } else if (action == "cycleAspect") {
+        cycleAspect();
+    } else if (action == "chooseNoSignalImage" && customNoSignal) {
+        chooseNoSignalImage();
+    } else if (action == "cycleNoSignalMode" || action == "cycleNoSignalFit" ||
+               action == "cycleNoSignalDimImage" || action == "clearNoSignalImage") {
+        if (action == "cycleNoSignalMode") {
+            customNoSignal = !customNoSignal;
+            if (customNoSignal && !noSignalImage)
+                noSignalImage = loadNoSignalImage(noSignalPath);
+        } else if (action == "cycleNoSignalFit") {
+            noSignalFit = (noSignalFit + 1) % std::size(noSignalFits);
+        } else if (action == "cycleNoSignalDimImage") {
+            dimNoSignal = !dimNoSignal;
+        } else {
+            noSignalPath.clear();
+            noSignalImage.reset();
+        }
+        scheduleSave();
+        queuePreviewDraw();
+        updateSettings();
+    } else if (action == "toggleHidePcCursor" && jsc_value_is_boolean(value)) {
+        hideCursor = jsc_value_to_boolean(value);
+        scheduleSave();
+        updateSettings();
+    } else if (action == "togglePreventSleep" && jsc_value_is_boolean(value)) {
+        preventSleep = jsc_value_to_boolean(value);
+        updateSleepInhibition();
+        scheduleSave();
+        updateSettings();
+    } else if (action == "cyclePanelSide") {
+        panelLeft = !panelLeft;
+        gtk_widget_queue_resize(overlay);
+        resizeHdr();
+        scheduleSave();
+        updateSettings();
+    } else if (action == "setLanguage" && jsc_value_is_string(value)) {
+        Text selected(jsc_value_to_string(value), g_free);
+        if (std::find(std::begin(languages), std::end(languages), selected.get()) != std::end(languages)) {
+            language = selected.get();
+            scheduleSave();
+            updateSettings();
+        }
     } else if (action == "toggleHDR" && jsc_value_is_boolean(value)) {
         setHdrPreference(jsc_value_to_boolean(value));
     } else if (action == "setAdaptiveSyncHint" && jsc_value_is_boolean(value)) {
@@ -1325,8 +1687,31 @@ void Viewer::handleMessage(JSCValue* message)
             scheduleSave();
             setVolume();
         }
+    } else if ((action == "setAudioFifoMs" || action == "setAudioRenderMs") && jsc_value_is_number(value)) {
+        const double ms = jsc_value_to_double(value);
+        if (ms >= 20 && ms <= 100 && ms == static_cast<int>(ms)) {
+            auto& buffer = action == "setAudioFifoMs" ? audioCaptureBuffer : audioPlaybackBuffer;
+            if (buffer != static_cast<int>(ms)) {
+                buffer = static_cast<int>(ms);
+                scheduleSave();
+                if (audio.element)
+                    startAudio();
+                else
+                    updateSettings();
+            }
+        }
     } else if (action == "screenshot") {
         screenshot();
+    } else if (action == "togglePiP") {
+        togglePictureInPicture();
+    } else if (action == "setPiPOpacity" && jsc_value_is_number(value)) {
+        const double opacity = jsc_value_to_double(value);
+        if (opacity >= 0.1 && opacity <= 1.0) {
+            pipOpacity = opacity;
+            if (pipWindow)
+                gtk_widget_set_opacity(pipWindow, pipOpacity);
+            scheduleSave();
+        }
     } else if (action == "fullscreen") {
         closeSettings();
         toggleFullscreen();
@@ -1337,6 +1722,7 @@ void Viewer::handleMessage(JSCValue* message)
 void Viewer::updateSettings()
 {
     updateContentHint();
+    updateCursor();
     gtk_label_set_text(GTK_LABEL(status), videoStatus.c_str());
     gtk_widget_set_visible(status, !newestFrame && !hdrFrame);
     if (!settingsReady || !gtk_widget_get_visible(GTK_WIDGET(settingsView)))
@@ -1382,8 +1768,32 @@ void Viewer::updateSettings()
     text("audioStatus", audioStatus);
     text("latencyText", lowLatency ? "Low" : "Clocked");
     text("linkText", "V4L2");
+    text("presentPacing", pacingModes[pacing].data());
+    text("aspectRatio", aspectPresets[aspect].label);
+    text("panelSide", panelLeft ? "Left" : "Right");
+    text("locale", language);
+    text("languagePreference", language);
+    text("noSignalMode", customNoSignal ? "image" : "default");
+    text("noSignalFit", noSignalFits[noSignalFit]);
+    Text imageName(g_path_get_basename(noSignalPath.c_str()), g_free);
+    text("noSignalImage", noSignalPath.empty() ? "" : imageName.get());
     text("negotiatedFormat", resolutionFormat);
     boolean("lowLatency", lowLatency);
+    boolean("pacingAvailable", !hdrSink);
+    boolean("vsync", vsync);
+#ifdef NITLINK_WAYLAND_TEARING
+    boolean("vsyncAvailable", tearingControl != nullptr);
+#else
+    boolean("vsyncAvailable", false);
+#endif
+    boolean("audioDrift", audioDrift);
+    boolean("hidePcCursorDuringGameplay", hideCursor);
+    boolean("preventSleep", preventSleep);
+    boolean("sleepInhibited", sleepInhibitor != 0);
+    boolean("noSignalImageAvailable", static_cast<bool>(noSignalImage));
+    boolean("noSignalDimImage", dimNoSignal);
+    boolean("pipOpen", pipWindow != nullptr);
+    boolean("pipAvailable", !hdrSink);
     boolean("hdrEnabled", preferHdr);
     boolean("adaptiveSyncHint", adaptiveSyncHint);
     boolean("adaptiveSyncHintAvailable", contentType != nullptr);
@@ -1393,8 +1803,28 @@ void Viewer::updateSettings()
     integer("negotiatedHeight", videoInfo.height);
     integer("negotiatedFpsNumerator", videoInfo.fps_n);
     integer("negotiatedFpsDenominator", videoInfo.fps_d);
+    integer("audioFifoMs", audioCaptureBuffer);
+    integer("audioRenderMs", audioPlaybackBuffer);
+    if (audioDiagnostics && audio.element) {
+        auto input = audio.child("input");
+        gint64 bufferTime = -1;
+        gint64 latencyTime = -1;
+        g_object_get(input.get(), "actual-buffer-time", &bufferTime, "actual-latency-time", &latencyTime, nullptr);
+        integer("pulseCaptureBufferUs", bufferTime >= 0 ? std::min<gint64>(bufferTime, G_MAXINT) : -1);
+        integer("pulseCapturePeriodUs", latencyTime >= 0 ? std::min<gint64>(latencyTime, G_MAXINT) : -1);
+        auto* query = gst_query_new_latency();
+        if (gst_element_query(audio.element.get(), query)) {
+            GstClockTime latency;
+            gst_query_parse_latency(query, nullptr, &latency, nullptr);
+            if (GST_CLOCK_TIME_IS_VALID(latency))
+                integer("pulsePipelineLatencyUs", std::min<GstClockTime>(latency / GST_USECOND, G_MAXINT));
+        }
+        gst_query_unref(query);
+    }
     json_builder_set_member_name(json, "volume");
     json_builder_add_double_value(json, volume);
+    json_builder_set_member_name(json, "pipOpacity");
+    json_builder_add_double_value(json, pipOpacity);
     json_builder_end_object(json);
     json_builder_end_object(json);
 
@@ -1407,12 +1837,85 @@ void Viewer::updateSettings()
         nullptr, nullptr, nullptr, nullptr, nullptr);
 }
 
+void Viewer::cycleAspect()
+{
+    aspect = (aspect + 1) % std::size(aspectPresets);
+    queuePreviewDraw();
+    scheduleSave();
+    updateSettings();
+}
+
+void Viewer::updateCursor()
+{
+    auto* surface = gtk_widget_get_window(canvas);
+    if (!surface)
+        return;
+    const bool settingsVisible = settingsView && gtk_widget_get_visible(GTK_WIDGET(settingsView));
+    GdkCursor* cursor = nullptr;
+    if (hideCursor && !settingsVisible && (newestFrame || hdrFrame))
+        cursor = gdk_cursor_new_for_display(gdk_window_get_display(surface), GDK_BLANK_CURSOR);
+    gdk_window_set_cursor(surface, cursor);
+    if (cursor)
+        g_object_unref(cursor);
+}
+
+void Viewer::updateSleepInhibition()
+{
+    if (preventSleep && !sleepInhibitor) {
+        sleepInhibitor = gtk_application_inhibit(application, GTK_WINDOW(window),
+            static_cast<GtkApplicationInhibitFlags>(GTK_APPLICATION_INHIBIT_IDLE | GTK_APPLICATION_INHIBIT_SUSPEND),
+            "NitLink capture preview");
+    } else if (!preventSleep && sleepInhibitor) {
+        gtk_application_uninhibit(application, sleepInhibitor);
+        sleepInhibitor = 0;
+    }
+}
+
 void Viewer::toggleFullscreen()
 {
     if (fullscreen)
         gtk_window_unfullscreen(GTK_WINDOW(window));
     else
         gtk_window_fullscreen(GTK_WINDOW(window));
+}
+
+void Viewer::togglePictureInPicture()
+{
+    if (pipWindow) {
+        gtk_widget_destroy(pipWindow);
+        return;
+    }
+    if (hdrSink)
+        return;
+
+    pipWindow = gtk_application_window_new(application);
+    gtk_window_set_title(GTK_WINDOW(pipWindow), "NitLink – Picture-in-picture");
+    gtk_window_set_default_size(GTK_WINDOW(pipWindow), 480, 270);
+    gtk_window_set_keep_above(GTK_WINDOW(pipWindow), TRUE);
+    if (auto* visual = gdk_screen_get_rgba_visual(gtk_widget_get_screen(pipWindow)))
+        gtk_widget_set_visual(pipWindow, visual);
+    gtk_widget_set_opacity(pipWindow, pipOpacity);
+    pipCanvas = gtk_drawing_area_new();
+    gtk_container_add(GTK_CONTAINER(pipWindow), pipCanvas);
+    g_signal_connect(pipCanvas, "draw", G_CALLBACK(+[](GtkWidget* target, cairo_t* cr, Viewer* self) -> gboolean {
+        self->draw(target, cr);
+        return TRUE;
+    }), this);
+    g_signal_connect(pipWindow, "key-press-event",
+        G_CALLBACK(+[](GtkWidget* widget, GdkEventKey* event, Viewer*) -> gboolean {
+            if (event->keyval != GDK_KEY_Escape &&
+                !(event->keyval == GDK_KEY_o && (event->state & GDK_MOD1_MASK)))
+                return FALSE;
+            gtk_widget_destroy(widget);
+            return TRUE;
+        }), this);
+    g_signal_connect(pipWindow, "destroy", G_CALLBACK(+[](GtkWidget*, Viewer* self) {
+        self->pipCanvas = nullptr;
+        self->pipWindow = nullptr;
+        self->updateSettings();
+    }), this);
+    gtk_widget_show_all(pipWindow);
+    updateSettings();
 }
 
 } // namespace
